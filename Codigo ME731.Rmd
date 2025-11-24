@@ -1,0 +1,403 @@
+---
+title: "Trabalho ME731"
+author: "Larissa Castilho"
+date: "2025-11-22"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+library(tidyverse)
+library(readxl)
+library(ggplot2)
+```
+
+# Lendo o arquivo
+```{r}
+data <- read_xlsx("Van Giffen Measurement Data.xlsx", sheet = "vGdata")
+```
+
+# EDA e tratamento dos dado
+```{r}
+head(data)
+```
+
+```{r}
+str(data)
+```
+44 variáveis e 488 observações
+
+```{r}
+contagem_na <- sapply(data, function(x) sum(is.na(x)))
+total_linhas <- nrow(data)
+porcentagem_na <- (contagem_na / total_linhas) * 100
+sort(porcentagem_na, decreasing = FALSE)
+```
+
+Removendo todas as colunas repetitivas, medidas da mandibula e/ou variáveis com mais de 30% de NAs (exceto Start Period e End Period)
+```{r}
+colunas_removidas <- c("ID", "Van Giffen ID_1", "Site location", "Latitude", "Longitude", "Skeletal part", "Object location",
+                       "Plis sourc", "PM4", "Comments", "Van Giffen ID_2", "F-F'", "H-H'", "D-mu", "End Period", "Start Period",
+                       "SS stud", "Alternate spelling", "BAI_ID", "Year collected", "Erster Hypoc", "ba", "RMO_ID", "Other_ID",
+                       "Latitude", "Longitude")
+```
+
+```{r}
+data <- data %>% select(-c(all_of(colunas_removidas)))
+```
+
+Ajustando a variável "A-S (S')" para ficar com valores apenas de A-S
+```{r}
+data <- data %>% mutate(!!"A-S (S')" := str_extract(.data[["A-S (S')"]], "([0-9.,]+)$")) %>%
+  mutate(!!"A-S (S')" := str_replace_all(.data[["A-S (S')"]], ",", ".") %>% as.numeric(.)) %>%
+  rename("A-S" = "A-S (S')")
+```
+
+Removendo todas as linhas que não contém informações em Start Range e/ou End Range Obs.: Tentei encontrar informações sobre os Site location que não possuiam Start e End Range para poder imputar esses valores, mas não encontrei nada na internet, por isso decidi remover essas 488 - 299 = 189 linhas
+```{r}
+data <- data %>% drop_na("Start Range", "End Range")
+```
+
+Observando os valores da média e da mediana percebemos que são valores bem próximos no geral, o que indica uma distribuição mais simétrica, portanto para a imputação usarei a média que considera o valor de todas as observações na coluna
+```{r}
+data_input <- data %>% mutate(across(.cols = where(is.numeric), .fns = ~coalesce(., mean(., na.rm = TRUE))))
+```
+
+Criando a variável Year considerando que ela será a média entre primeiro ano em Start Range e o ultimo ano de End Range
+```{r}
+data <- data_input %>%
+  mutate(Start_Year = case_when(is.na(`Start Range`) ~ NA_integer_,
+                                str_detect(`Start Range`, "BC") ~ -as.integer(str_extract(`Start Range`, "^\\s*(\\d+)", group = 1)),
+                                str_detect(`Start Range`, "AD") ~ as.integer(str_extract(`Start Range`, "^\\s*(\\d+)", group = 1)),
+                                TRUE ~ NA_integer_),
+         End_Year = case_when(is.na(`End Range`) | `End Range` == "NA" ~ NA_integer_,
+                              str_detect(`End Range`, "AD$") ~ as.integer(str_extract(`End Range`, "(\\d+)\\s*AD$", group = 1)),
+                              str_detect(`End Range`, "BC$") ~ -as.integer(str_extract(`End Range`, "(\\d+)\\s*BC$", group = 1)),
+                              TRUE ~ NA_integer_)) %>% 
+  select(-c("Start Range", "End Range"))
+```
+
+Tirando a média entre Start_Year e End_Year para usar como a variável de ano dos ossos (Year)
+```{r}
+data$Year <- (data$Start_Year + data$End_Year) / 2
+data <- data %>% select(-c(Start_Year, End_Year))
+```
+
+```{r}
+df <- data %>%
+  mutate(Period = case_when(Year >= 1950 ~ "Recent", Year >= 1500 & Year <= 1949 ~ "Modern Era",
+                            Year >= 1050 & Year <= 1499 ~ " Late Medieval Period", Year >= 450 & Year <= 1049 ~ "Early Medieval Period",
+                            Year >= 270 & Year <= 449 ~ "Late Roman Age", Year >= 70 & Year <= 269 ~ "Middle Roman Age",
+                            Year >= 12 & Year <= 69 ~ "Early Roman Age", Year >= -800 & Year <= -13 ~ "Iron Age",
+                            TRUE ~ "Outro/Não Classificado")) %>%
+  select(-c(Year))
+
+table(df$Period)
+```
+Selecionando apenas aqueles que tem 5 ou mais observações por período para conseguir fazer uma análise minimamente mais consistente
+```{r}
+df <- df %>% add_count(Period) %>% filter(n >= 5) %>% select(-n)
+table(df$Period)
+```
+
+# PCA
+Não usarei o Método de Procrustes porque os dados são de morfometria tradicional (apenas distâncias lineares), então seguirei o caminho da análise multivariada tradicional
+
+Selecionando apenas as variáveis de medidas do crânio
+```{r}
+df_pca <- df %>% select(-c(Period))
+```
+
+Padronizando os dados: escala unitária para que as variáveis com maior magnitude não dominem o cálculo dos componentes, o que é crucial quando as variáveis estão em escalas diferentes
+```{r}
+df_padronizado <- scale(df_pca)
+```
+
+Calculando a matriz de correlação S
+```{r}
+S <- cov(df_padronizado)
+```
+
+Calculando autovalores e autovetores
+```{r}
+eigen <- eigen(S)
+autovalores <- eigen$values
+autovetores <- eigen$vectors
+```
+
+Variância explicada por componente
+```{r}
+var_explicada <- autovalores / sum(autovalores)
+```
+
+Variância acumulada
+```{r}
+var_acumulada <- cumsum(var_explicada)
+```
+
+Loadings (contribuição de cada variável às PCs): como usamos a matriz de correlação os autovetores podem ser interpretados como as cargas
+```{r}
+loadings <- autovetores
+vars <- colnames(df_pca[, sapply(df_pca, is.numeric)])
+df_loadings <- data.frame(var = vars, PC1 = loadings[,1], PC2 = loadings[,2])
+```
+
+```{r}
+grafico1 <- ggplot() +
+  geom_segment(data = df_loadings,
+               aes(x = 0, y = 0,
+                   xend = PC1,
+                   yend = PC2),
+               arrow = arrow(length = unit(0.25, "cm")),
+               color = "red", linewidth = 1.2) +
+
+  geom_text(data = df_loadings,
+            aes(x = PC1, y = PC2, label = var),
+            color = "red", fontface = "bold", vjust = -0.5) +
+
+  coord_equal() +
+  theme_minimal() +
+  labs(title = "Biplot", x = "PC1", y = "PC2") +
+  coord_fixed(ratio = 0.20)
+```
+
+```{r}
+#ggsave("biplot.png", plot = grafico1, width = 8, height = 6, dpi = 300)
+```
+
+
+### MANOVA
+```{r}
+scores <- df_padronizado %*% autovetores
+```
+
+```{r}
+df_manova <- data.frame(Period = df$Period, PC1 = scores[,1], PC2 = scores[,2])
+```
+
+```{r}
+Y <- df_manova %>% select(-c(Period))
+Y <- as.matrix(Y)
+grupo <- factor(df_manova$Period)
+```
+
+Calculando as médias:
+
+- Média geral:
+```{r}
+Y_bar <- as.matrix(colMeans(Y))
+```
+
+- Médias por grupo:
+```{r}
+media_grupo <- aggregate(Y, list(grupo), mean)
+media_grupo
+```
+
+Calculando matrizes H (entre grupos) e E (dentro dos grupos):
+
+```{r}
+grupos <- levels(grupo)
+p <- ncol(Y)
+```
+
+- Matriz H
+```{r}
+H <- matrix(0, p, p)
+
+for (g in grupos) {
+  Yg <- Y[grupo == g, ]
+  nj <- nrow(Yg)
+  mean_g <- colMeans(Yg)
+  diff <- mean_g - Y_bar
+  H <- H + nj * (diff %*% t(diff))
+}
+```
+
+- Matriz E
+```{r}
+E <- matrix(0, p, p)
+
+for (g in grupos) {
+  Yg <- Y[grupo == g, ]
+  mean_g <- colMeans(Yg)
+  for (i in 1:nrow(Yg)) {
+    diff <- Yg[i, ] - mean_g
+    E <- E + diff %*% t(diff)
+  }
+}
+```
+
+Lambda de Wilks
+```{r}
+lambda <- det(E) / det(E + H)
+lambda
+```
+
+### LDA
+Separando em variável preditora (X) e variável-alvo (grupo)
+```{r}
+X <- df %>% select(-c(Period))
+```
+
+```{r}
+grupo <- factor(df$Period)
+```
+
+Padronizando as variáveis preditoras
+```{r}
+X_padronizado <- scale(X)
+```
+
+Calculando as médias:
+
+- Média geral:
+```{r}
+X_bar <- as.matrix(colMeans(X_padronizado))
+```
+
+- Médias por grupo:
+```{r}
+media_grupo <- aggregate(X_padronizado, list(grupo), mean)
+media_grupo
+```
+
+Calculando matrizes H (entre grupos) e E (dentro dos grupos):
+```{r}
+grupos <- levels(grupo)
+p <- ncol(X_padronizado)
+```
+
+- Matriz H:
+```{r}
+H <- matrix(0, p, p)
+
+for (g in grupos) {
+  Xg <- X_padronizado[grupo == g, ]
+  nj <- nrow(Xg)
+  mean_g <- colMeans(Xg)
+  diff <- mean_g - X_bar
+  H <- H + nj * (diff %*% t(diff))
+}
+```
+
+- Matriz E:
+```{r}
+E <- matrix(0, p, p)
+
+for (g in grupos) {
+  Xg <- X_padronizado[grupo == g, ]
+  mean_g <- colMeans(Xg)
+  for (i in 1:nrow(Xg)) {
+    diff <- Xg[i, ] - mean_g
+    E <- E + diff %*% t(diff)
+  }
+}
+```
+
+Encontrando autovetores de $E^{-1}H$
+```{r}
+eigens <- eigen(solve(E) %*% H)
+```
+
+```{r}
+j <- nlevels(grupo)
+```
+
+```{r}
+autovalores <- eigens$values[1:(j - 1)]
+autovetores <- eigens$vectors[, 1:(j - 1)]
+```
+
+- Os autovetores e autovetores devem ser reais, então pegamos a parte real
+```{r}
+autovalores <- Re(autovalores)
+autovetores <- Re(autovetores)
+```
+
+```{r}
+scaling <- autovetores
+vars <- colnames(X[, sapply(X, is.numeric)])
+df_scaling <- data.frame(var = vars, LD1 = scaling[,1], LD2 = scaling[,2])
+```
+
+Conclusão do LDA
+```{r}
+soma_autovalores <- sum(autovalores[1:2])
+proporcao_LD1 <- autovalores[1] / soma_autovalores
+proporcao_LD2 <- autovalores[2] / soma_autovalores
+```
+
+```{r}
+ordem_decrescente <- order(autovalores, decreasing = TRUE)
+autovetores_ordenados <- autovetores[, ordem_decrescente]
+```
+
+```{r}
+p <- ncol(df %>% select(-Period)) # Número de variáveis
+g <- nlevels(grupo)       # Número de grupos
+j <- min(p, g - 1)
+```
+
+```{r}
+coeficientes_lda <- Re(autovetores_ordenados[, 1:j])
+colnames(coeficientes_lda) <- paste0("LD", 1:j)
+```
+
+```{r}
+lda_scores <- X_padronizado %*% autovetores
+colnames(lda_scores) <- colnames(coeficientes_lda)
+```
+
+```{r}
+df_scores <- data.frame(
+  Period = df$Period,
+  LD1 = lda_scores[, "LD1"],
+  LD2 = lda_scores[, "LD2"]
+)
+```
+
+```{r}
+# Calcular as médias (centroides) dos grupos
+df_centroides <- df_scores %>%
+  group_by(Period) %>%
+  summarise(
+    LD1_media = mean(LD1),
+    LD2_media = mean(LD2)
+  )
+```
+
+```{r}
+
+grafico2 <- ggplot(df_scores, aes(x = LD1, y = LD2, color = Period)) +
+  geom_point(alpha = 0.7, size = 3) +
+  geom_point(data = df_centroides,
+             aes(x = LD1_media, y = LD2_media),
+             shape = 15, # Quadrado
+             size = 3,
+             color = "black") +
+  geom_text(data = df_centroides,
+            aes(x = LD1_media, y = LD2_media, label = Period),
+            color = "black",
+            size = 3,
+            fontface = "bold",
+            vjust = -1) + 
+  labs(
+    x = "LD1",
+    y = "LD2",
+    color = "Período"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+#ggsave("scoresLDA.pdf", plot = grafico2, width = 8, height = 6, dpi = 300)
+```
+
+
+
+
+
